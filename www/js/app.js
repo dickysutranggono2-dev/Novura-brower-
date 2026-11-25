@@ -38,6 +38,7 @@ engine.on('favicon',e=>{const h=host(e.url||'');if(!h||!e.icon||e.icon.length>20
 engine.on('downloadError',e=>{lastErr=(e.error||'kesalahan tidak diketahui')+(e.url?' ['+host(e.url)+']':'');toast('Unduhan gagal: '+(e.error||'?'));render();refreshDl()});
 engine.on('popupBlocked',()=>toast('Popup iklan diblokir'));
 engine.on('blocked',()=>toast('Tautan ke aplikasi lain diblokir'));
+engine.on('authExternal',()=>toast('Login dibuka di Chrome — selesaikan login di sana, jangan tutup dengan X sebelum selesai. Kalau sudah login, tekan tombol globe di address bar untuk lanjut di Chrome.'));
 S.fav=S.fav||{};
 const lt=(t,h)=>esc(((t||h||'?')[0]||'?').toUpperCase());
 function favHtml(u,t,net){const h=host(u||''),k=Object.keys(IC).find(d=>h===d||h.endsWith('.'+d));
@@ -85,6 +86,7 @@ $('#url').addEventListener('keydown',e=>{if(e.key==='Enter'){e.target.blur();go(
 $('#sf').onsubmit=e=>{e.preventDefault();go($('#q').value);$('#q').value=''};
 const A={
  reload(){engine.reload()},back(){engine.back()},fwd(){engine.fwd()},home(){show('home')},opendl(){engine.openDownloads()},
+ chrome(){engine.openCurrentSiteInCustomTab();toast('Membuka situs ini di Chrome...')},
  bmk(){const t=S.tabs[S.active];if(!t||!t.url)return;const i=S.bm.findIndex(b=>b.u===t.url);i>=0?(S.bm.splice(i,1),toast('Bookmark dihapus')):(S.bm.unshift({u:t.url,t:t.title}),toast('Bookmark disimpan'));save()},
  newtab(){S.tabs.push({url:'',title:'Tab Baru'});S.active=S.tabs.length-1;save();$('#q').value='';show('home')},
  clearhist(){S.hist=[];save();render();toast('Riwayat dihapus')},

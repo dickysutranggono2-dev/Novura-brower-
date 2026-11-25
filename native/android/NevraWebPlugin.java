@@ -1,6 +1,8 @@
 package com.nevra.browser;
 
+import android.app.Activity;
 import android.app.DownloadManager;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
@@ -15,7 +17,10 @@ import android.view.View;
 import android.util.Log;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -25,6 +30,7 @@ import android.webkit.WebViewClient;
 import androidx.browser.customtabs.CustomTabsIntent;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import java.util.ArrayList;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -64,6 +70,9 @@ public class NevraWebPlugin extends Plugin {
     private WebView web;
     private View customView;
     private WebChromeClient.CustomViewCallback customCb;
+    private static final int FILE_CHOOSER_REQ = 1001;
+    private ValueCallback<Uri[]> fileChooserCb;
+    private String lastAuthSite = "";
 
     static boolean goBackIfPossible() {
         if (sSelf != null && sSelf.customView != null) {
@@ -142,15 +151,104 @@ public class NevraWebPlugin extends Plugin {
         }
     }
 
-    // Buka halaman autentikasi Google di browser sistem, bukan embedded WebView.
+    // Beri tahu UI (JS) bahwa login dialihkan ke Chrome/Custom Tab, supaya UI bisa
+    // menjelaskan: selesaikan login di sana, dan situsnya bisa dibuka lagi di Chrome
+    // lewat tombol globe di address bar. Sesi Custom Tab TIDAK pindah ke WebView,
+    // itu batasan Android, bukan bug: cookie Chrome dan cookie WebView beda tempat.
+    private void notifyAuthExternal(String authUrl, String siteUrl) {
+        try {
+            JSObject o = new JSObject();
+            o.put("url", authUrl == null ? "" : authUrl);
+            o.put("site", siteUrl == null ? "" : siteUrl);
+            notifyListeners("authExternal", o);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void openAuthInCustomTab(String authUrl) {
+        if (web != null && web.getUrl() != null) lastAuthSite = web.getUrl();
+        notifyAuthExternal(authUrl, lastAuthSite);
+        openInCustomTab(authUrl);
+    }
+
+    // UA seperti Chrome mobile asli: hapus penanda WebView ("; wv" dan "Version/4.0").
+    // Banyak situs (bukan cuma Google) menolak login kalau UA-nya ketahuan WebView.
+    // Ini TIDAK menjamin Google mau login di dalam WebView — Google juga mengecek
+    // header lain — makanya login Google tetap dilempar ke Custom Tab di bawah.
+    private String chromeLikeUserAgent(Context ctx) {
+        try {
+            String def = WebSettings.getDefaultUserAgent(ctx);
+            if (def == null || def.isEmpty()) def = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+            def = def.replace("; wv", "").replace("Version/4.0 ", "").replace("Version/4.0", "");
+            return def;
+        } catch (Exception e) {
+            return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+        }
+    }
+
+    private void applyBrowserSettings(WebView w) {
+        WebSettings s = w.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setSupportZoom(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
+        s.setSupportMultipleWindows(true);
+        // PENTING: banyak tombol login / OAuth / wallet memakai window.open().
+        // Dulu false, jadi popup login tidak pernah terbuka.
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        s.setAllowContentAccess(true);
+        try { s.setTextZoom(100); } catch (Exception ignored) {}
+        try { s.setUserAgentString(chromeLikeUserAgent(w.getContext())); } catch (Exception ignored) {}
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(w, true);
+    }
+
+    private static boolean hostEnds(String host, String suffix) {
+        return host.equals(suffix) || host.endsWith("." + suffix);
+    }
+
+    // Provider login yang memblokir WebView dan HARUS dibuka di Custom Tab (Chrome asli).
+    // Daftar ini sengaja luas supaya berlaku ke semua web, bukan cuma KieDex / Google.
     private boolean isExternalAuthUrl(String url) {
         if (url == null) return false;
-        Uri uri = Uri.parse(url);
+        Uri uri;
+        try { uri = Uri.parse(url); } catch (Exception e) { return false; }
         String host = uri.getHost();
         if (host == null) return false;
         host = host.toLowerCase(java.util.Locale.ROOT);
-        return host.equals("accounts.google.com")
-                || host.equals("accounts.youtube.com");
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(java.util.Locale.ROOT);
+        String full = url.toLowerCase(java.util.Locale.ROOT);
+        // Google / YouTube
+        if (hostEnds(host, "accounts.google.com") || hostEnds(host, "accounts.youtube.com")
+                || hostEnds(host, "oauth2.googleapis.com")) return true;
+        // Microsoft
+        if (hostEnds(host, "login.microsoftonline.com") || hostEnds(host, "login.live.com")
+                || hostEnds(host, "login.microsoft.com")) return true;
+        // Apple
+        if (hostEnds(host, "appleid.apple.com")) return true;
+        // Facebook / Meta — hanya halaman OAuth-nya, bukan facebook.com biasa
+        if (hostEnds(host, "facebook.com") && (path.contains("/dialog/oauth") || path.contains("/login"))) return true;
+        // GitHub / Discord / X / LinkedIn OAuth
+        if (hostEnds(host, "github.com") && path.contains("/login/oauth")) return true;
+        if (hostEnds(host, "discord.com") && path.contains("/oauth2")) return true;
+        if ((hostEnds(host, "api.twitter.com") || hostEnds(host, "x.com")) && path.contains("/oauth")) return true;
+        if (hostEnds(host, "linkedin.com") && path.contains("/oauth")) return true;
+        // Telegram OAuth
+        if (hostEnds(host, "oauth.telegram.org")) return true;
+        // Provider generik: host auth0 / okta / cognito, atau path oauth/authorize di host login khusus
+        if (host.contains("auth0") || host.contains("okta") || host.contains("cognito")) return true;
+        if ((full.contains("oauth2/authorize") || full.contains("oauth/authorize"))
+                && (host.contains("google") || host.contains("facebook") || host.contains("microsoft")
+                || host.contains("apple") || host.contains("github") || host.contains("discord"))) return true;
+        return false;
     }
 
     private void ensure() {
@@ -159,19 +257,7 @@ public class NevraWebPlugin extends Plugin {
         web = new WebView(getActivity());
         sWeb = web;
         sSelf = this;
-        WebSettings s = web.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setLoadWithOverviewMode(true);
-        s.setUseWideViewPort(true);
-        s.setSupportZoom(true);
-        s.setBuiltInZoomControls(true);
-        s.setDisplayZoomControls(false);
-        s.setSupportMultipleWindows(true);
-        s.setJavaScriptCanOpenWindowsAutomatically(false);
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
-        cm.setAcceptThirdPartyCookies(web, true);
+        applyBrowserSettings(web);
 
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -182,7 +268,7 @@ public class NevraWebPlugin extends Plugin {
                     return true;
                 }
                 if (isExternalAuthUrl(u)) {
-                    openInCustomTab(u);
+                    openAuthInCustomTab(u);
                     return true;
                 }
                 if (u.startsWith("http://") || u.startsWith("https://")) return false;
@@ -207,6 +293,7 @@ public class NevraWebPlugin extends Plugin {
 
             @Override
             public void onPageFinished(WebView v, String u) {
+                try { CookieManager.getInstance().flush(); } catch (Exception ignored) {}
                 state("pageFinished", v, u);
             }
         });
@@ -219,7 +306,10 @@ public class NevraWebPlugin extends Plugin {
                     return false;
                 }
                 // Tangkap alamat tujuan popup lewat WebView sementara, lalu putuskan: iklan diblokir, lainnya dibuka di halaman ini.
+                // WebView sementara ini WAJIB dikasih setting yang sama (JS nyala, UA Chrome),
+                // kalau tidak popup login yang pakai JS redirect tidak akan pernah kebaca alamatnya.
                 final WebView tmp = new WebView(getActivity());
+                applyBrowserSettings(tmp);
                 tmp.setWebViewClient(new WebViewClient() {
                     private boolean done = false;
 
@@ -227,7 +317,7 @@ public class NevraWebPlugin extends Plugin {
                         if (done || u == null || u.equals("about:blank")) return;
                         done = true;
                         if (isExternalAuthUrl(u)) {
-                            openInCustomTab(u);
+                            openAuthInCustomTab(u);
                         } else if (isAd(u) || !(u.startsWith("http://") || u.startsWith("https://"))) {
                             notifyListeners("popupBlocked", new JSObject());
                         } else {
@@ -244,6 +334,11 @@ public class NevraWebPlugin extends Plugin {
 
                     @Override
                     public void onPageStarted(WebView t, String u, Bitmap f) {
+                        handle(u);
+                    }
+
+                    @Override
+                    public void onPageFinished(WebView t, String u) {
                         handle(u);
                     }
                 });
@@ -287,6 +382,42 @@ public class NevraWebPlugin extends Plugin {
                 JSObject o = new JSObject();
                 o.put("progress", p);
                 notifyListeners("progress", o);
+            }
+
+            // Banyak situs login / KYC minta upload file (KTP, foto) — tanpa ini tombol upload mati.
+            @Override
+            public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileChooserCb != null) fileChooserCb.onReceiveValue(null);
+                fileChooserCb = cb;
+                try {
+                    Intent intent = params.createIntent();
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    getActivity().startActivityForResult(intent, FILE_CHOOSER_REQ);
+                    return true;
+                } catch (Exception e) {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                        getActivity().startActivityForResult(Intent.createChooser(intent, "Pilih file"), FILE_CHOOSER_REQ);
+                        return true;
+                    } catch (Exception ignored) {
+                        fileChooserCb = null;
+                        cb.onReceiveValue(null);
+                        return false;
+                    }
+                }
+            }
+
+            // Situs yang minta kamera / mikrofon (verifikasi wajah, dll) — izinkan untuk halaman https.
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                try { request.grant(request.getResources()); } catch (Exception e) { try { request.deny(); } catch (Exception ignored) {} }
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                try { callback.invoke(origin, true, false); } catch (Exception ignored) {}
             }
         });
 
@@ -367,6 +498,40 @@ public class NevraWebPlugin extends Plugin {
         return dm.enqueue(r);
     }
 
+    // Dipanggil dari MainActivity.onActivityResult (dan dari Capacitor kalau ia meneruskan).
+    // fileChooserCb di-nol-kan dulu, jadi kalau dipanggil dua kali, panggilan kedua aman (return).
+    public static void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (sSelf != null) sSelf.handleFileChooserResult(requestCode, resultCode, data);
+    }
+
+    private void handleFileChooserResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != FILE_CHOOSER_REQ || fileChooserCb == null) return;
+        ValueCallback<Uri[]> cb = fileChooserCb;
+        fileChooserCb = null;
+        try {
+            Uri[] results = null;
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    ClipData clip = data.getClipData();
+                    ArrayList<Uri> list = new ArrayList<>();
+                    for (int i = 0; i < clip.getItemCount(); i++) list.add(clip.getItemAt(i).getUri());
+                    results = list.toArray(new Uri[0]);
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
+            cb.onReceiveValue(results);
+        } catch (Exception e) {
+            try { cb.onReceiveValue(null); } catch (Exception ignored) {}
+        }
+    }
+
+    @Override
+    protected void handleOnActivityResult(int requestCode, int resultCode, Intent data) {
+        super.handleOnActivityResult(requestCode, resultCode, data);
+        handleFileChooserResult(requestCode, resultCode, data);
+    }
+
     @PluginMethod
     public void toast(final PluginCall call) {
         final String t = call.getString("text");
@@ -420,6 +585,29 @@ public class NevraWebPlugin extends Plugin {
         }
         ui(() -> {
             try {
+                openInCustomTab(url);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject(String.valueOf(e.getMessage()));
+            }
+        });
+    }
+
+    // Buka situs yang sedang dibuka di WebView, di Chrome/Custom Tab.
+    // Dipakai setelah login Google selesai di Custom Tab: karena sesi Chrome tidak
+    // pindah ke WebView, cara supaya tetap login adalah lanjutkan situs itu di Chrome.
+    // Kalau situsnya terakhir dibuka dari login (lastAuthSite), pakai itu; kalau tidak, pakai URL WebView sekarang.
+    @PluginMethod
+    public void openCurrentSiteInCustomTab(final PluginCall call) {
+        ui(() -> {
+            try {
+                String url = null;
+                if (lastAuthSite != null && !lastAuthSite.isEmpty()) url = lastAuthSite;
+                else if (web != null) url = web.getUrl();
+                if (url == null || !(url.startsWith("https://") || url.startsWith("http://"))) {
+                    call.reject("Tidak ada situs yang sedang dibuka");
+                    return;
+                }
                 openInCustomTab(url);
                 call.resolve();
             } catch (Exception e) {
