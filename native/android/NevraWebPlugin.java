@@ -136,8 +136,12 @@ public class NevraWebPlugin extends Plugin {
 
     private void openInCustomTab(String url) {
         try {
+            // Samakan toolbar Custom Tab dengan identitas visual Nevra.
+            // Google OAuth tetap memakai browser tepercaya (bukan WebView tertanam).
             CustomTabsIntent tabs = new CustomTabsIntent.Builder()
+                    .setToolbarColor(android.graphics.Color.rgb(37, 150, 246))
                     .setShowTitle(true)
+                    .setUrlBarHidingEnabled(true)
                     .build();
             tabs.launchUrl(getActivity(), Uri.parse(url));
         } catch (Exception e) {
