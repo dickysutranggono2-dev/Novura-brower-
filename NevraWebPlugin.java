@@ -160,15 +160,29 @@ public class NevraWebPlugin extends Plugin {
             JSObject o = new JSObject();
             o.put("url", authUrl == null ? "" : authUrl);
             o.put("site", siteUrl == null ? "" : siteUrl);
+            o.put("retryOnTrustedBrowser", true);
             notifyListeners("authExternal", o);
         } catch (Exception ignored) {
         }
     }
 
     private void openAuthInCustomTab(String authUrl) {
-        if (web != null && web.getUrl() != null) lastAuthSite = web.getUrl();
-        notifyAuthExternal(authUrl, lastAuthSite);
-        openInCustomTab(authUrl);
+        // OAuth popup tidak boleh dipindahkan sendirian ke Custom Tab:
+        // beberapa situs (mis. Google Identity Services popup) membutuhkan
+        // window.opener/postMessage dari halaman asal. Jika hanya URL Google
+        // yang dibuka di Custom Tab, callback popup terputus dan situs
+        // menampilkan "Sign-in was interrupted".
+        //
+        // Buka ulang HALAMAN ASAL di browser tepercaya. Pengguna kemudian
+        // menekan tombol login sekali lagi di sana, sehingga halaman dan
+        // popup OAuth berjalan dalam konteks browser yang sama.
+        String site = web != null ? web.getUrl() : null;
+        if (site != null && (site.startsWith("https://") || site.startsWith("http://"))) {
+            lastAuthSite = site;
+        }
+        String target = (lastAuthSite != null && !lastAuthSite.isEmpty()) ? lastAuthSite : authUrl;
+        notifyAuthExternal(authUrl, target);
+        openInCustomTab(target);
     }
 
     // UA seperti Chrome mobile asli: hapus penanda WebView ("; wv" dan "Version/4.0").

@@ -38,7 +38,7 @@ engine.on('favicon',e=>{const h=host(e.url||'');if(!h||!e.icon||e.icon.length>20
 engine.on('downloadError',e=>{lastErr=(e.error||'kesalahan tidak diketahui')+(e.url?' ['+host(e.url)+']':'');toast('Unduhan gagal: '+(e.error||'?'));render();refreshDl()});
 engine.on('popupBlocked',()=>toast('Popup iklan diblokir'));
 engine.on('blocked',()=>toast('Tautan ke aplikasi lain diblokir'));
-engine.on('authExternal',()=>toast('Login aman dibuka lewat browser tepercaya. Selesaikan login, lalu kembali ke Nevra.'));
+engine.on('authExternal',()=>toast('Situs dibuka di browser tepercaya. Tekan tombol Login Google sekali lagi di halaman tersebut.'));
 S.fav=S.fav||{};
 const lt=(t,h)=>esc(((t||h||'?')[0]||'?').toUpperCase());
 function favHtml(u,t,net){const h=host(u||''),k=Object.keys(IC).find(d=>h===d||h.endsWith('.'+d));
